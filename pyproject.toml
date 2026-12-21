@@ -8,15 +8,19 @@ authors = [{name = "Javad Dalirani", email = "jdalirani82@gmail.com"}]
 readme = "README.md"
 license = {text = "MIT"}
 dynamic = ["version", "description"]
-requires-python = ">=3.7"
+requires-python = ">=3.9"
 dependencies = [
-    "aiohttp",
-    "aiofiles",
+    "aiohttp>=3.8",
+    "aiofiles>=0.8",
 ]
+
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
+
+[project.optional-dependencies]
+socks = ["aiohttp-socks>=0.8"]
 
 [project.urls]
 Homepage = "https://github.com/javad2nd/aioprogress"

@@ -1,10 +1,15 @@
-from time import time
-from inspect import iscoroutinefunction
-from typing import Optional
-import asyncio
-from dataclasses import dataclass
+from __future__ import annotations
 
-from aioprogress.utils import format_time, format_bytes
+import asyncio
+import logging
+from dataclasses import dataclass
+from inspect import iscoroutinefunction
+from time import time
+from typing import Optional
+
+from aioprogress.utils import format_bytes, format_time
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -79,8 +84,7 @@ class Progress:
         >>> progress(1024, 10240)  # current bytes, total bytes
     """
 
-    NONE = lambda x: None
-    kwargs: dict = dict()
+    NONE = staticmethod(lambda x: None)
 
     def __init__(
             self,
@@ -95,65 +99,151 @@ class Progress:
         Args:
             callback: Function to call with progress updates. If None, uses default printer
             interval: Minimum time between updates in seconds
-            loop: Event loop for async callbacks. Uses current loop if None
+            loop: Event loop for async callbacks. Uses the running loop if None
         """
         self.callback = callback or self.default
         self.interval = interval
         self.start_time: float | None = None
         self.last_edit: float = 0
         self.last_bytes: float = 0
-        self.loop = loop or asyncio.get_event_loop()
+        # Do not call asyncio.get_event_loop() here: it is deprecated and
+        # raises when Progress is created outside a running loop (the
+        # common case). The loop is resolved lazily when needed.
+        self.loop = loop
         self.kwargs = kwargs or dict()
+        self._pending_task: asyncio.Task | None = None
+        self._pending_data: ProgressData | None = None
 
-    def __call__(self, current: float, total: float) -> None:
-        """
-        Update progress with current download status.
+    def reset(self) -> None:
+        """Reset timing/byte counters (e.g. before a fresh transfer)."""
+        self.start_time = None
+        self.last_edit = 0
+        self.last_bytes = 0
+        self._pending_data = None
 
-        Calculates speed, ETA, and percentage, then calls the callback
-        with relevant parameters based on its signature.
-
-        Args:
-            current: Bytes downloaded so far
-            total: Total bytes to download (0 if unknown)
-        """
+    def _get_progress(self, current: float, total: float) -> Optional[ProgressData]:
         now = time()
-        self.start_time = self.start_time or now
 
-        if now - self.last_edit < self.interval and current != total:
-            return
-        self.last_edit = now
+        if self.start_time is None:
+            self.start_time = now
+            self.last_edit = now
+            self.last_bytes = current
+            first = True
+        else:
+            first = False
+
+        if current < self.last_bytes:
+            # Transfer restarted from an earlier position (retry/resume
+            # fallback); rebase so speed never goes negative.
+            self.start_time = now
+            self.last_edit = now
+            self.last_bytes = current
+            first = True
+
+        if not first and now - self.last_edit < self.interval and current != total:
+            return None
 
         elapsed = now - self.start_time
-        speed = (current - self.last_bytes) / max(now - self.last_edit, 1)
-        progress = round(current / total * 100, 2) if total > 0 else 0
-        eta = (total - current) / speed if speed > 0 else 0
+        if first:
+            speed = 0.0
+        else:
+            dt = now - self.last_edit
+            speed = (current - self.last_bytes) / dt if dt > 0 else 0.0
+        self.last_edit = now
+        self.last_bytes = current
 
-        current_str = format_bytes(current)
-        total_str = format_bytes(total)
-        speed_str = format_bytes(speed) + "/s"
-        elapsed_str = format_time(elapsed)
-        eta_str = format_time(eta)
+        progress = round(min(max(current / total * 100, 0.0), 100.0), 2) if total > 0 else 0
+        eta = (total - current) / speed if speed > 0 and total > current else 0
 
-        datas = ProgressData(
+        return ProgressData(
             current=current,
             total=total,
             speed=speed,
             elapsed=elapsed,
             eta=eta,
             progress=progress,
-            current_human_readable=current_str,
-            total_human_readable=total_str,
-            speed_human_readable=speed_str,
-            elapsed_human_readable=elapsed_str,
-            eta_human_readable=eta_str,
+            current_human_readable=format_bytes(current),
+            total_human_readable=format_bytes(total),
+            speed_human_readable=format_bytes(speed) + "/s",
+            elapsed_human_readable=format_time(elapsed),
+            eta_human_readable=format_time(eta),
         )
 
+    def __call__(self, current: float, total: float) -> None:
+        """
+        Update progress with current download status.
+
+        Calculates speed, ETA, and percentage, then calls the callback.
+        Async callbacks are scheduled without blocking the caller; if one
+        is still running, only the latest update is delivered after it
+        finishes (updates are coalesced instead of piling up as tasks).
+
+        Args:
+            current: Bytes downloaded so far
+            total: Total bytes to download (0 if unknown)
+        """
+        datas = self._get_progress(current, total)
+        if not datas:
+            return
+
         if iscoroutinefunction(self.callback):
-            self.loop.create_task(self.callback(datas, **self.kwargs))
+            self._schedule(datas)
         else:
             self.callback(datas, **self.kwargs)
 
-        self.last_bytes = current
+    def _schedule(self, datas: ProgressData) -> None:
+        loop = self.loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                logger.warning(
+                    "Progress async callback called with no running event "
+                    "loop; update dropped")
+                return
+        if self._pending_task is not None and not self._pending_task.done():
+            # Coalesce: keep only the newest update.
+            self._pending_data = datas
+            return
+        self._pending_task = loop.create_task(self._run_callback(datas))
+
+    async def _run_callback(self, datas: ProgressData) -> None:
+        try:
+            await self.callback(datas, **self.kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Progress callback failed")
+        # Deliver the coalesced latest update, if any arrived meanwhile.
+        while self._pending_data is not None:
+            datas, self._pending_data = self._pending_data, None
+            try:
+                await self.callback(datas, **self.kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Progress callback failed")
+
+    async def call(self, current: float, total: float) -> None:
+        """
+        Update progress with current download status. (async callback)
+
+        Same as __call__ but awaits async callbacks inline instead of
+        scheduling them. Suitable as a progress callback for libraries
+        that await it (e.g. Pyrogram).
+
+        Args:
+            current: Bytes downloaded so far
+            total: Total bytes to download (0 if unknown)
+        """
+        datas = self._get_progress(current, total)
+        if not datas:
+            return
+
+        if iscoroutinefunction(self.callback):
+            await self.callback(datas, **self.kwargs)
+        else:
+            self.callback(datas, **self.kwargs)
 
     def default(self, progress: ProgressData):
         """Default progress callback that prints percentage."""
