@@ -51,6 +51,9 @@ additive and opt-in.
 ### Added
 - `DownloadConfig(atomic_output=True)` (opt-in): download into
   `<output>.part` and rename into place on completion.
+- `SyncProgress` (sync `__call__`, sync callbacks only) and
+  `AsyncProgress` (async `__call__`, awaitable instance for
+  libraries like Pyrogram) alongside the hybrid `Progress`.
 - `Progress.reset()`, `FetchConfig.proxy_headers`, optional shared
   `session=` for `URLInfoFetcher`.
 - Speed-test and event classes exported from the package root.

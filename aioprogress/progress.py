@@ -65,7 +65,7 @@ class ProgressData:
         return f"{self.progress:.2f}%"
 
 
-class Progress:
+class _ProgressBase:
     """
     Handles progress tracking and updates for file downloads.
 
@@ -169,14 +169,33 @@ class Progress:
             eta_human_readable=format_time(eta),
         )
 
+    def default(self, progress: ProgressData):
+        """Default progress callback that prints percentage."""
+        print(progress)
+
+    def update(self, **kwargs):
+        self.kwargs.update(kwargs)
+
+    def get(self, item, default=None):
+        return self.kwargs.get(item, default)
+
+    def set(self, key, value):
+        self.kwargs.update({key: value})
+
+
+class Progress(_ProgressBase):
+    """Hybrid progress tracker (the original behavior).
+
+    ``progress(current, total)`` is a plain sync call: sync callbacks run
+    inline, async callbacks are scheduled on the event loop without
+    blocking the caller (updates coalesce, latest wins). Use
+    ``await progress.call(current, total)`` to await an async callback
+    inline instead.
+    """
+
     def __call__(self, current: float, total: float) -> None:
         """
         Update progress with current download status.
-
-        Calculates speed, ETA, and percentage, then calls the callback.
-        Async callbacks are scheduled without blocking the caller; if one
-        is still running, only the latest update is delivered after it
-        finishes (updates are coalesced instead of piling up as tasks).
 
         Args:
             current: Bytes downloaded so far
@@ -185,7 +204,6 @@ class Progress:
         datas = self._get_progress(current, total)
         if not datas:
             return
-
         if iscoroutinefunction(self.callback):
             self._schedule(datas)
         else:
@@ -226,11 +244,10 @@ class Progress:
 
     async def call(self, current: float, total: float) -> None:
         """
-        Update progress with current download status. (async callback)
+        Update progress, awaiting async callbacks inline. (async callback)
 
-        Same as __call__ but awaits async callbacks inline instead of
-        scheduling them. Suitable as a progress callback for libraries
-        that await it (e.g. Pyrogram).
+        Suitable as a progress callback for libraries that await it
+        (e.g. Pyrogram, via ``progress.call``).
 
         Args:
             current: Bytes downloaded so far
@@ -239,21 +256,56 @@ class Progress:
         datas = self._get_progress(current, total)
         if not datas:
             return
-
         if iscoroutinefunction(self.callback):
             await self.callback(datas, **self.kwargs)
         else:
             self.callback(datas, **self.kwargs)
 
-    def default(self, progress: ProgressData):
-        """Default progress callback that prints percentage."""
-        print(progress)
 
-    def update(self, **kwargs):
-        self.kwargs.update(kwargs)
+class SyncProgress(_ProgressBase):
+    """Synchronous progress tracker: ``progress(current, total)``.
 
-    def get(self, item, default=None):
-        return self.kwargs.get(item, default)
+    The callback must be a plain function; it runs inline on every
+    (throttled) update. Passing an async callback raises TypeError at
+    construction instead of silently dropping updates — use
+    AsyncProgress or Progress for those.
+    """
 
-    def set(self, key, value):
-        self.kwargs.update({key: value})
+    def __init__(self, callback: Optional[callable] = None,
+                 interval: float = 1.0,
+                 loop: asyncio.AbstractEventLoop = None, **kwargs) -> None:
+        if callback is not None and iscoroutinefunction(callback):
+            raise TypeError(
+                "SyncProgress requires a synchronous callback; "
+                "use AsyncProgress or Progress for async callbacks")
+        super().__init__(callback, interval, loop, **kwargs)
+
+    def __call__(self, current: float, total: float) -> None:
+        datas = self._get_progress(current, total)
+        if datas:
+            self.callback(datas, **self.kwargs)
+
+    # Sync alias mirroring Progress.call / AsyncProgress.call.
+    call = __call__
+
+
+class AsyncProgress(_ProgressBase):
+    """Asynchronous progress tracker: ``await progress(current, total)``.
+
+    Async callbacks are awaited inline; sync callbacks are called
+    inline too. The instance itself is an async callable, so it can be
+    handed directly to libraries that await their progress callback
+    (e.g. Pyrogram's ``progress=AsyncProgress(cb, interval=3)``).
+    """
+
+    async def __call__(self, current: float, total: float) -> None:
+        datas = self._get_progress(current, total)
+        if not datas:
+            return
+        if iscoroutinefunction(self.callback):
+            await self.callback(datas, **self.kwargs)
+        else:
+            self.callback(datas, **self.kwargs)
+
+    # Async alias mirroring Progress.call.
+    call = __call__
