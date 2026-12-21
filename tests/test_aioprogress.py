@@ -12,8 +12,8 @@ import unittest
 from aiohttp import web
 
 from aioprogress import (
-    AsyncDownloader, AsyncDownloadSpeedTester, DownloadConfig,
-    DownloadManager, Progress, get_url_info,
+    AsyncDownloader, AsyncDownloadSpeedTester, AsyncProgress, DownloadConfig,
+    DownloadManager, Progress, SyncProgress, get_url_info,
 )
 from aioprogress.fetch_info import URLInfoFetcher
 
@@ -120,6 +120,39 @@ class AioprogressTest(unittest.IsolatedAsyncioTestCase):
         # First + coalesced latest, not 20 queued tasks.
         self.assertLessEqual(len(got), 3)
         self.assertEqual(got[-1], 20)
+
+    def test_sync_progress_call(self):
+        got = []
+        p = SyncProgress(got.append, interval=0)
+        self.assertFalse(inspect.iscoroutinefunction(p.__call__))
+        p(25, 100)
+        p.call(50, 100)
+        self.assertEqual([d.progress for d in got], [25.0, 50.0])
+
+    def test_sync_progress_rejects_async_callback(self):
+        async def cb(data):
+            pass
+
+        with self.assertRaises(TypeError):
+            SyncProgress(cb)
+
+    async def test_async_progress_call(self):
+        got = []
+
+        async def cb(data):
+            got.append(data)
+
+        p = AsyncProgress(cb, interval=0)
+        self.assertTrue(inspect.iscoroutinefunction(p.__call__))
+        await p(25, 100)
+        await p.call(50, 100)
+        self.assertEqual([d.progress for d in got], [25.0, 50.0])
+
+    async def test_async_progress_accepts_sync_callback(self):
+        got = []
+        p = AsyncProgress(got.append, interval=0)
+        await p(10, 100)
+        self.assertEqual(got[-1].progress, 10.0)
 
     def test_progress_created_without_running_loop(self):
         # Used to raise/deprecate via asyncio.get_event_loop() in __init__.

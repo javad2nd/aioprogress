@@ -7,7 +7,7 @@ and concurrent downloads.
 __version__ = "0.2.3"
 
 from .downloader import DownloadState, DownloadConfig, AsyncDownloader, DownloadManager
-from .progress import Progress, ProgressData
+from .progress import Progress, SyncProgress, AsyncProgress, ProgressData
 from .utils import format_bytes, format_time
 from .fetch_info import get_url_info, get_multiple_url_info, URLInfoFetcher, URLInfo, FetchMethod, FetchConfig
 from .events import (
@@ -25,7 +25,7 @@ from .speedtest import (
 __all__ = [
     "__version__",
     "DownloadState", "DownloadConfig", "AsyncDownloader", "DownloadManager",
-    "Progress", "ProgressData", "format_bytes", "format_time",
+    "Progress", "SyncProgress", "AsyncProgress", "ProgressData", "format_bytes", "format_time",
     "get_url_info", "get_multiple_url_info", "URLInfoFetcher", "URLInfo",
     "FetchMethod", "FetchConfig",
     "DownloadEvent", "DownloadStartEvent", "DownloadCompleteEvent",
