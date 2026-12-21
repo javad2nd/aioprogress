@@ -14,7 +14,7 @@ Supports resume downloads, progress tracking, cancellation, proxy support, and c
 ```
 pip install aioprogress
 ```
-### With SOCK5 Support:
+### With SOCKS Support:
 ```
-pip install aioprogress aiohttp-socks
+pip install aioprogress[socks]
 ```

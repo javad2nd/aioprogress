@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from .utils import format_bytes, format_time
 from enum import Enum

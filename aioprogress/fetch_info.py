@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import typing
 import mimetypes
@@ -7,6 +9,8 @@ from os.path import basename, splitext
 from dataclasses import dataclass, field
 from enum import Enum
 import aiohttp
+
+from ._proxy import build_connector, proxy_request_kwargs
 
 
 class FetchMethod(Enum):
@@ -118,6 +122,7 @@ class FetchConfig:
     validate_ssl: bool = True
     proxy_url: typing.Optional[str] = None
     proxy_auth: typing.Optional[typing.Tuple[str, str]] = None
+    proxy_headers: dict = field(default_factory=dict)
     trust_env: bool = True
     libmagic_available: bool = field(init=False)
     force_extension_detection: bool = True
@@ -187,7 +192,6 @@ class URLInfoFetcher:
         b'ftypM4V': ('video/mp4', 'mp4', 0.9),
         b'ftypmp42': ('video/mp4', 'mp4', 0.9),
         b'\x00\x00\x00\x14ftypqt': ('video/quicktime', 'mov', 1.0),
-        b'RIFF': ('video/avi', 'avi', 0.8),
         b'FLV\x01': ('video/x-flv', 'flv', 1.0),
         b'\x47\x40': ('video/mp2t', 'ts', 0.7),
         b'OggS': ('application/ogg', 'ogg', 0.9),
@@ -195,14 +199,12 @@ class URLInfoFetcher:
         b'\xFF\xF3': ('audio/mpeg', 'mp3', 0.8),
         b'\xFF\xF2': ('audio/mpeg', 'mp3', 0.8),
         b'ID3': ('audio/mpeg', 'mp3', 0.9),
-        b'RIFF': ('audio/wav', 'wav', 0.7),
         b'fLaC': ('audio/flac', 'flac', 1.0),
         b'\x89PNG\r\n\x1a\n': ('image/png', 'png', 1.0),
         b'\xFF\xD8\xFF': ('image/jpeg', 'jpg', 1.0),
         b'GIF87a': ('image/gif', 'gif', 1.0),
         b'GIF89a': ('image/gif', 'gif', 1.0),
         b'BM': ('image/bmp', 'bmp', 0.9),
-        b'RIFF': ('image/webp', 'webp', 0.7),
         b'%PDF': ('application/pdf', 'pdf', 1.0),
         b'PK\x03\x04': ('application/zip', 'zip', 0.8),
         b'PK\x05\x06': ('application/zip', 'zip', 0.8),
@@ -252,79 +254,75 @@ class URLInfoFetcher:
         'apk': 'application/vnd.android.package-archive',
     }
 
-    def __init__(self, config: FetchConfig = None):
+    def __init__(self, config: FetchConfig = None,
+                 session: typing.Optional[aiohttp.ClientSession] = None):
         """
         Initialize the URL info fetcher.
 
         Args:
             config: Configuration options. Uses defaults if None.
+            session: Existing session to reuse (not closed by the fetcher).
+                Lets callers share one connection pool between fetching
+                metadata and downloading.
         """
         self.config = config or FetchConfig()
-        self.session: aiohttp.ClientSession = None
+        self.session: aiohttp.ClientSession = session
+        self._owns_session = session is None
+
+    def _request_headers(self, extra: typing.Optional[dict] = None) -> dict:
+        # A user-supplied User-Agent wins over the configured default.
+        headers = {'User-Agent': self.config.user_agent, **self.config.headers}
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _request_kwargs(self) -> dict:
+        return {
+            'allow_redirects': True,
+            'max_redirects': self.config.max_redirects,
+            **proxy_request_kwargs(self.config.proxy_url,
+                                   self.config.proxy_auth,
+                                   self.config.proxy_headers),
+        }
 
     async def __aenter__(self):
         """Async context manager entry. Sets up HTTP session with proxy support."""
-        connector_kwargs = {'ssl': self.config.validate_ssl}
-
-        if self.config.proxy_url:
-            connector = aiohttp.TCPConnector(**connector_kwargs)
-
-            session_kwargs = {
-                'connector': connector,
-                'timeout': self.config.timeout,
-                'headers': {**self.config.headers, 'User-Agent': self.config.user_agent},
-                'trust_env': self.config.trust_env
-            }
-
-            if self.config.proxy_url.startswith(('http://', 'https://')):
-                session_kwargs['proxy'] = self.config.proxy_url
-
-                if self.config.proxy_auth:
-                    session_kwargs['proxy_auth'] = aiohttp.BasicAuth(
-                        self.config.proxy_auth[0],
-                        self.config.proxy_auth[1]
-                    )
-
-            elif self.config.proxy_url.startswith('socks'):
-                try:
-                    import aiohttp_socks
-                    from aiohttp_socks import ProxyType
-
-                    proxy_type = ProxyType.SOCKS5 if 'socks5' in self.config.proxy_url else ProxyType.SOCKS4
-                    proxy_parts = self.config.proxy_url.replace('socks4://', '').replace('socks5://', '').split(':')
-                    proxy_host = proxy_parts[0]
-                    proxy_port = int(proxy_parts[1]) if len(proxy_parts) > 1 else 1080
-
-                    connector = aiohttp_socks.ProxyConnector(
-                        proxy_type=proxy_type,
-                        host=proxy_host,
-                        port=proxy_port,
-                        username=self.config.proxy_auth[0] if self.config.proxy_auth else None,
-                        password=self.config.proxy_auth[1] if self.config.proxy_auth else None,
-                        **connector_kwargs
-                    )
-                    session_kwargs['connector'] = connector
-
-                except ImportError:
-                    raise ImportError("aiohttp-socks is required for SOCKS proxy support")
-            else:
-                raise ValueError(f"Unsupported proxy protocol: {self.config.proxy_url}")
-        else:
-            connector = aiohttp.TCPConnector(**connector_kwargs)
-            session_kwargs = {
-                'connector': connector,
-                'timeout': self.config.timeout,
-                'headers': {**self.config.headers, 'User-Agent': self.config.user_agent},
-                'trust_env': self.config.trust_env
-            }
-
-        self.session = aiohttp.ClientSession(**session_kwargs)
+        if self.session is None or self.session.closed:
+            connector = build_connector(self.config.validate_ssl,
+                                        self.config.proxy_url,
+                                        self.config.proxy_auth)
+            self.session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=self.config.timeout,
+                trust_env=self.config.trust_env,
+            )
+            self._owns_session = True
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Async context manager exit. Cleans up HTTP session."""
-        if self.session:
+        """Async context manager exit. Cleans up HTTP session if owned."""
+        if self.session and self._owns_session:
             await self.session.close()
+            self.session = None
+
+    @staticmethod
+    def _sanitize_filename(filename: typing.Optional[str]) -> typing.Optional[str]:
+        """Strip any directory components from a server-supplied filename.
+
+        Content-Disposition / URL filenames are untrusted: without this,
+        ``../../etc/x`` or an absolute path would escape the download
+        directory when joined onto it.
+        """
+        if not filename:
+            return None
+        name = unquote(filename).replace('\\', '/').rsplit('/', 1)[-1]
+        name = ''.join(ch for ch in name if ch.isprintable()).strip().strip('.')
+        if not name:
+            return None
+        if len(name) > 255:
+            stem, dot, ext = name.rpartition('.')
+            name = (stem[:255 - len(ext) - 1] + dot + ext) if dot else name[:255]
+        return name
 
     def _extract_filename_from_url(self, url: str) -> typing.Optional[str]:
         """
@@ -341,7 +339,8 @@ class URLInfoFetcher:
             path = unquote(parsed.path)
             filename = basename(path)
 
-            if filename and '.' in filename and len(filename) < 256:
+            filename = self._sanitize_filename(filename)
+            if filename and '.' in filename:
                 return filename
         except Exception:
             pass
@@ -369,7 +368,7 @@ class URLInfoFetcher:
 
         for pattern in patterns:
             if match := search(pattern, disposition, IGNORECASE):
-                filename = unquote(match.group(1).strip())
+                filename = self._sanitize_filename(match.group(1).strip().strip('"'))
                 if filename:
                     return filename
 
@@ -453,6 +452,14 @@ class URLInfoFetcher:
         for signature, (mime_type, extension, confidence) in self.MAGIC_BYTES_SIGNATURES.items():
             if content.startswith(signature):
                 return mime_type, extension, confidence
+
+        if len(content) >= 12 and content[4:8] == b'ftyp':
+            brand = content[8:12].decode('ascii', 'ignore').strip().lower()
+            if brand.startswith('qt'):
+                return 'video/quicktime', 'mov', 0.95
+            if brand.startswith('m4'):
+                return 'video/mp4', 'm4v', 0.95
+            return 'video/mp4', 'mp4', 0.9
 
         for signature in [b'RIFF']:
             if content.startswith(signature):
@@ -567,22 +574,28 @@ class URLInfoFetcher:
         info = URLInfo(url=url)
 
         try:
-            async with self.session.head(url, allow_redirects=True) as response:
+            async with self.session.head(
+                    url, headers=self._request_headers(),
+                    **self._request_kwargs()) as response:
                 info.status_code = response.status
                 info.headers = dict(response.headers)
-                info.redirect_url = str(response.url) if response.url != url else None
+                info.redirect_url = str(response.url) if str(response.url) != url else None
 
                 if response.status >= 400:
                     return info, False
 
-                info.size = int(response.headers.get('Content-Length', 0)) or None
+                try:
+                    info.size = int(response.headers.get('Content-Length', 0)) or None
+                except (TypeError, ValueError):
+                    info.size = None
                 info.content_type = response.headers.get('Content-Type')
                 info.mime_type, _ = self._parse_content_type(info.content_type)
                 info.last_modified = response.headers.get('Last-Modified')
                 info.etag = response.headers.get('ETag')
                 info.server = response.headers.get('Server')
                 info.content_encoding = response.headers.get('Content-Encoding')
-                info.supports_resume = 'bytes' in response.headers.get('Accept-Ranges', '')
+                info.supports_resume = 'bytes' in response.headers.get(
+                    'Accept-Ranges', '').lower()
 
                 disposition = response.headers.get('Content-Disposition')
                 if disposition:
@@ -610,14 +623,44 @@ class URLInfoFetcher:
         headers = {'Range': f'bytes=0-{self.config.partial_size - 1}'}
 
         try:
-            async with self.session.get(url, headers=headers, allow_redirects=True) as response:
+            async with self.session.get(
+                    url, headers=self._request_headers(headers),
+                    **self._request_kwargs()) as response:
                 if response.status not in (200, 206):
+                    if existing_info.status_code is None:
+                        existing_info.status_code = response.status
                     return existing_info, False
 
                 existing_info.headers.update(dict(response.headers))
-                existing_info.redirect_url = str(response.url) if response.url != url else None
+                existing_info.status_code = response.status
+                existing_info.redirect_url = (
+                    str(response.url) if str(response.url) != url else None)
+                if response.status == 206:
+                    # A partial response proves Range support even when the
+                    # HEAD response carried no Accept-Ranges header.
+                    existing_info.supports_resume = True
+                if not existing_info.filename:
+                    disposition = response.headers.get('Content-Disposition')
+                    if disposition:
+                        existing_info.filename = \
+                            self._extract_filename_from_disposition(disposition)
+                        if existing_info.filename:
+                            existing_info.fetch_methods.add(
+                                FetchMethod.CONTENT_DISPOSITION)
+                if not existing_info.mime_type:
+                    existing_info.content_type = response.headers.get('Content-Type')
+                    existing_info.mime_type, _ = self._parse_content_type(
+                        existing_info.content_type)
 
-                content = await response.read()
+                # Read at most partial_size bytes. Servers that ignore the
+                # Range header answer 200 with the whole body; reading it
+                # all would download the entire file into memory.
+                content = b''
+                async for chunk in response.content.iter_chunked(8192):
+                    content += chunk
+                    if len(content) >= self.config.partial_size:
+                        content = content[:self.config.partial_size]
+                        break
 
                 if content:
                     magic_mime, magic_ext, magic_confidence = self._detect_mime_from_magic_bytes(content)
@@ -639,15 +682,40 @@ class URLInfoFetcher:
                 if response.status == 206:
                     content_range = response.headers.get('Content-Range', '')
                     if '/' in content_range:
-                        total_size = content_range.split('/')[-1]
+                        total_size = content_range.split('/')[-1].strip()
                         if total_size.isdigit():
                             existing_info.size = int(total_size)
+                elif existing_info.size is None:
+                    try:
+                        existing_info.size = int(
+                            response.headers.get('Content-Length', 0)) or None
+                    except (TypeError, ValueError):
+                        pass
 
                 existing_info.fetch_methods.add(FetchMethod.PARTIAL_GET)
                 return existing_info, True
 
         except Exception:
             return existing_info, False
+
+    def _needs_partial_get(self, info: URLInfo, head_ok: bool) -> bool:
+        """Partial GET only when HEAD left something worth probing for.
+
+        Skipping it when HEAD already gave filename, size and a specific
+        MIME type saves a request (and, on Range-ignoring servers, a
+        needless transfer) on every download.
+        """
+        if not head_ok:
+            return True
+        if not info.filename or info.size is None:
+            return True
+        if not info.mime_type:
+            return True
+        generic = {'application/octet-stream', 'application/binary',
+                   'binary/octet-stream', 'application/unknown',
+                   'unknown/unknown'}
+        return info.mime_type in generic and (
+            self.config.enable_magic_bytes or self.config.enable_content_sniffing)
 
     async def fetch_info(self, url: str) -> URLInfo:
         """
@@ -683,18 +751,19 @@ class URLInfoFetcher:
             raise RuntimeError("Use async context manager or call __aenter__ first")
 
         info = URLInfo(url=url)
+        head_ok = False
 
         if self.config.use_head_request:
-            info, success = await self._try_head_request(url)
-            if not success and info.status_code and info.status_code >= 400:
-                return info
+            # A failed HEAD (many servers reject it with 403/405 while GET
+            # works) must not end the lookup; fall through to partial GET.
+            info, head_ok = await self._try_head_request(url)
 
         url_filename = self._extract_filename_from_url(info.redirect_url or url)
         if url_filename and not info.filename:
             info.filename = url_filename
             info.fetch_methods.add(FetchMethod.URL_PARSING)
 
-        if self.config.use_partial_get:
+        if self.config.use_partial_get and self._needs_partial_get(info, head_ok):
             info, _ = await self._try_partial_get(info.redirect_url or url, info)
 
         if info.filename and not info.extension:
@@ -755,14 +824,13 @@ class URLInfoFetcher:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         info_dict = {}
-        for result in results:
+        for url, result in zip(urls, results):
             if isinstance(result, Exception):
-                error_info = URLInfo(url="unknown")
-                error_info.fetch_methods.add(FetchMethod.HEAD_REQUEST)
-                info_dict["error"] = error_info
+                # Key the failure by its own URL instead of collapsing
+                # every error into a single "error" entry.
+                info_dict[url] = URLInfo(url=url)
             else:
-                url, info = result
-                info_dict[url] = info
+                info_dict[result[0]] = result[1]
 
         return info_dict
 
@@ -785,7 +853,9 @@ class URLInfoFetcher:
             ...         print("URL is not accessible")
         """
         try:
-            async with self.session.head(url, allow_redirects=True) as response:
+            async with self.session.head(
+                    url, headers=self._request_headers(),
+                    **self._request_kwargs()) as response:
                 return response.status < 400
         except Exception:
             return False

@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 from asyncio import Semaphore, gather, sleep
-from time import time
-from aiohttp import ClientSession, ClientTimeout, TCPConnector
+from time import monotonic, time
+from aiohttp import ClientResponseError, ClientSession, ClientTimeout, TCPConnector
 from typing import Dict, List, Optional, Callable
 from dataclasses import dataclass
 from statistics import mean, median
@@ -92,8 +94,9 @@ class AsyncDownloadSpeedTester:
         self.timeout = ClientTimeout(total=timeout)
         self.chunk_size = chunk_size
         self.max_retries = max_retries
+        self.max_connections = max_connections
         self.retry_delay = retry_delay
-        self.connector = TCPConnector(limit=max_connections)
+        self.connector: Optional[TCPConnector] = None
         self.session_headers = {'User-Agent': user_agent}
         self._session: Optional[ClientSession] = None
 
@@ -109,6 +112,9 @@ class AsyncDownloadSpeedTester:
     async def _ensure_session(self):
         """Ensure aiohttp session is created and ready for use."""
         if self._session is None or self._session.closed:
+            # Connector is created here (inside the running loop) and
+            # recreated after close(), never reused once closed.
+            self.connector = TCPConnector(limit=self.max_connections)
             self._session = ClientSession(
                 connector=self.connector,
                 headers=self.session_headers,
@@ -119,8 +125,68 @@ class AsyncDownloadSpeedTester:
         """Close the aiohttp session and connector to free resources."""
         if self._session and not self._session.closed:
             await self._session.close()
-        if self.connector:
-            await self.connector.close()
+        self._session = None
+        self.connector = None
+
+    async def _run_test(self, url, max_size=None, duration_seconds=None,
+                        progress_callback=None, headers=None) -> SpeedResult:
+        """Shared engine for size- and/or duration-limited tests.
+
+        progress_callback receives (bytes_downloaded, speed_mbps, elapsed)
+        throttled to ~4 calls/second instead of once per chunk.
+        """
+        await self._ensure_session()
+        # A duration test must not be killed by the (shorter) default
+        # total timeout; give it room beyond the requested duration.
+        timeout = self.timeout
+        if duration_seconds:
+            needed = duration_seconds + 30
+            if not timeout.total or timeout.total < needed:
+                timeout = ClientTimeout(total=needed)
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                start = monotonic()
+                bytes_downloaded = 0
+                last_callback = 0.0
+                async with self._session.get(
+                        url, headers=headers or {}, timeout=timeout) as response:
+                    response.raise_for_status()
+                    status_code = response.status
+                    async for chunk in response.content.iter_chunked(self.chunk_size):
+                        bytes_downloaded += len(chunk)
+                        elapsed = monotonic() - start
+                        if progress_callback and elapsed - last_callback >= 0.25:
+                            last_callback = elapsed
+                            speed = (bytes_downloaded * 8) / (elapsed * 1_000_000) \
+                                if elapsed > 0 else 0
+                            progress_callback(bytes_downloaded, speed, elapsed)
+                        if max_size and bytes_downloaded >= max_size:
+                            break
+                        if duration_seconds and elapsed >= duration_seconds:
+                            break
+                duration = monotonic() - start
+                speed_bps = bytes_downloaded * 8 / duration if duration > 0 else 0
+                return SpeedResult(
+                    url=url, bytes_downloaded=bytes_downloaded,
+                    duration=duration, speed_mbps=speed_bps / 1_000_000,
+                    speed_kbps=speed_bps / 1_000, status_code=status_code)
+            except ClientResponseError as e:
+                if e.status < 500 and e.status not in (408, 429):
+                    return SpeedResult(url=url, bytes_downloaded=0, duration=0,
+                                       speed_mbps=0, speed_kbps=0,
+                                       status_code=e.status, error=str(e))
+                if attempt == self.max_retries:
+                    return SpeedResult(url=url, bytes_downloaded=0, duration=0,
+                                       speed_mbps=0, speed_kbps=0,
+                                       status_code=e.status, error=str(e))
+                await sleep(self.retry_delay * (2 ** attempt))
+            except Exception as e:
+                if attempt == self.max_retries:
+                    return SpeedResult(url=url, bytes_downloaded=0, duration=0,
+                                       speed_mbps=0, speed_kbps=0,
+                                       status_code=0, error=str(e))
+                await sleep(self.retry_delay * (2 ** attempt))
 
     async def test_single_url(
             self,
@@ -129,71 +195,15 @@ class AsyncDownloadSpeedTester:
             progress_callback: Optional[Callable[[int, float], None]] = None,
             headers: Optional[Dict[str, str]] = None
     ) -> Optional[SpeedResult]:
+        """Test download speed from a single URL (optionally size-limited).
+
+        progress_callback receives (bytes_downloaded, current_speed_mbps).
         """
-        Test download speed from a single URL asynchronously.
-
-        Downloads data from the specified URL and measures the transfer speed.
-        Can optionally limit the download size and provide progress updates.
-
-        Args:
-            url: URL to download from
-            max_size: Maximum bytes to download (None for entire file)
-            progress_callback: Optional callback function called with (bytes_downloaded, current_speed_mbps)
-            headers: Optional additional headers for the request
-
-        Returns:
-            SpeedResult object containing test results, or None if all retries failed
-        """
-        await self._ensure_session()
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                start_time = time()
-                bytes_downloaded = 0
-
-                request_headers = headers or {}
-
-                async with self._session.get(url, headers=request_headers) as response:
-                    response.raise_for_status()
-
-                    async for chunk in response.content.iter_chunked(self.chunk_size):
-                        bytes_downloaded += len(chunk)
-
-                        if progress_callback:
-                            current_duration = time() - start_time
-                            if current_duration > 0:
-                                current_speed = (bytes_downloaded * 8) / (current_duration * 1_000_000)
-                                progress_callback(bytes_downloaded, current_speed)
-
-                        if max_size and bytes_downloaded >= max_size:
-                            break
-
-                duration = time() - start_time
-                speed_bps = bytes_downloaded * 8 / duration if duration > 0 else 0
-                speed_mbps = speed_bps / 1_000_000
-                speed_kbps = speed_bps / 1_000
-
-                return SpeedResult(
-                    url=url,
-                    bytes_downloaded=bytes_downloaded,
-                    duration=duration,
-                    speed_mbps=speed_mbps,
-                    speed_kbps=speed_kbps,
-                    status_code=response.status
-                )
-
-            except Exception as e:
-                if attempt == self.max_retries:
-                    return SpeedResult(
-                        url=url,
-                        bytes_downloaded=0,
-                        duration=0,
-                        speed_mbps=0,
-                        speed_kbps=0,
-                        status_code=0,
-                        error=str(e)
-                    )
-                await sleep(self.retry_delay * (2 ** attempt))
+        callback = None
+        if progress_callback:
+            callback = lambda b, s_, e: progress_callback(b, s_)
+        return await self._run_test(url, max_size=max_size,
+                                    progress_callback=callback, headers=headers)
 
     async def test_duration_based(
             self,
@@ -202,74 +212,13 @@ class AsyncDownloadSpeedTester:
             progress_callback: Optional[Callable[[int, float, float], None]] = None,
             headers: Optional[Dict[str, str]] = None
     ) -> Optional[SpeedResult]:
+        """Test download speed for a fixed duration.
+
+        progress_callback receives (bytes_downloaded, speed_mbps, elapsed).
         """
-        Test download speed for a specific duration in seconds.
-
-        Downloads data for the specified time period, measuring how much data
-        can be transferred within that timeframe.
-
-        Args:
-            url: URL to download from
-            duration_seconds: Duration to run the test in seconds
-            progress_callback: Optional callback with (bytes_downloaded, current_speed_mbps, elapsed_time)
-            headers: Optional additional headers for the request
-
-        Returns:
-            SpeedResult object with results from the duration-based test or None
-        """
-        await self._ensure_session()
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                start_time = time()
-                bytes_downloaded = 0
-                target_end_time = start_time + duration_seconds
-
-                request_headers = headers or {}
-
-                async with self._session.get(url, headers=request_headers) as response:
-                    response.raise_for_status()
-
-                    async for chunk in response.content.iter_chunked(self.chunk_size):
-                        current_time = time()
-
-                        if current_time >= target_end_time:
-                            break
-
-                        bytes_downloaded += len(chunk)
-
-                        if progress_callback:
-                            elapsed_time = current_time - start_time
-                            if elapsed_time > 0:
-                                current_speed = (bytes_downloaded * 8) / (elapsed_time * 1_000_000)
-                                progress_callback(bytes_downloaded, current_speed, elapsed_time)
-
-                actual_duration = time() - start_time
-                speed_bps = bytes_downloaded * 8 / actual_duration if actual_duration > 0 else 0
-                speed_mbps = speed_bps / 1_000_000
-                speed_kbps = speed_bps / 1_000
-
-                return SpeedResult(
-                    url=url,
-                    bytes_downloaded=bytes_downloaded,
-                    duration=actual_duration,
-                    speed_mbps=speed_mbps,
-                    speed_kbps=speed_kbps,
-                    status_code=response.status
-                )
-
-            except Exception as e:
-                if attempt == self.max_retries:
-                    return SpeedResult(
-                        url=url,
-                        bytes_downloaded=0,
-                        duration=0,
-                        speed_mbps=0,
-                        speed_kbps=0,
-                        status_code=0,
-                        error=str(e)
-                    )
-                await sleep(self.retry_delay * (2 ** attempt))
+        return await self._run_test(url, duration_seconds=duration_seconds,
+                                    progress_callback=progress_callback,
+                                    headers=headers)
 
     async def test_duration_with_size_limit(
             self,
@@ -279,80 +228,14 @@ class AsyncDownloadSpeedTester:
             progress_callback: Optional[Callable[[int, float, float], None]] = None,
             headers: Optional[Dict[str, str]] = None
     ) -> Optional[SpeedResult]:
+        """Test until the duration elapses or max_size is reached.
+
+        progress_callback receives (bytes_downloaded, speed_mbps, elapsed).
         """
-        Test download speed for a specific duration with optional size limit.
-
-        This method combines both time-based and size-based constraints, stopping
-        when either the duration is reached OR max_size is downloaded, whichever
-        comes first. This is ideal for consistent testing across different
-        connection speeds.
-
-        Args:
-            url: URL to download from
-            duration_seconds: Maximum duration to run the test in seconds
-            max_size: Maximum bytes to download (None for no size limit)
-            progress_callback: Optional callback with (bytes_downloaded, current_speed_mbps, elapsed_time)
-            headers: Optional additional headers for the request
-
-        Returns:
-            SpeedResult object with results from the duration/size-limited test or None
-        """
-        await self._ensure_session()
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                start_time = time()
-                bytes_downloaded = 0
-                target_end_time = start_time + duration_seconds
-
-                request_headers = headers or {}
-
-                async with self._session.get(url, headers=request_headers) as response:
-                    response.raise_for_status()
-
-                    async for chunk in response.content.iter_chunked(self.chunk_size):
-                        current_time = time()
-
-                        if current_time >= target_end_time:
-                            break
-
-                        bytes_downloaded += len(chunk)
-
-                        if max_size and bytes_downloaded >= max_size:
-                            break
-
-                        if progress_callback:
-                            elapsed_time = current_time - start_time
-                            if elapsed_time > 0:
-                                current_speed = (bytes_downloaded * 8) / (elapsed_time * 1_000_000)
-                                progress_callback(bytes_downloaded, current_speed, elapsed_time)
-
-                actual_duration = time() - start_time
-                speed_bps = bytes_downloaded * 8 / actual_duration if actual_duration > 0 else 0
-                speed_mbps = speed_bps / 1_000_000
-                speed_kbps = speed_bps / 1_000
-
-                return SpeedResult(
-                    url=url,
-                    bytes_downloaded=bytes_downloaded,
-                    duration=actual_duration,
-                    speed_mbps=speed_mbps,
-                    speed_kbps=speed_kbps,
-                    status_code=response.status
-                )
-
-            except Exception as e:
-                if attempt == self.max_retries:
-                    return SpeedResult(
-                        url=url,
-                        bytes_downloaded=0,
-                        duration=0,
-                        speed_mbps=0,
-                        speed_kbps=0,
-                        status_code=0,
-                        error=str(e)
-                    )
-                await sleep(self.retry_delay * (2 ** attempt))
+        return await self._run_test(url, max_size=max_size,
+                                    duration_seconds=duration_seconds,
+                                    progress_callback=progress_callback,
+                                    headers=headers)
 
     async def test_multiple_urls(
             self,
@@ -533,16 +416,19 @@ class AsyncDownloadSpeedTester:
             List of SpeedResult objects from all monitoring tests
         """
         results = []
-        start_time = time()
+        deadline = monotonic() + duration_seconds
 
-        while time() - start_time < duration_seconds:
+        while monotonic() < deadline:
             result = await self.test_single_url(url, max_size)
             results.append(result)
 
             if callback:
                 callback(result)
 
-            await sleep(interval_seconds)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            await sleep(min(interval_seconds, remaining))
 
         return results
 

@@ -15,6 +15,8 @@ def format_bytes(byte: float, decimals: int = 2) -> str:
         >>> format_bytes(1536, 1)
         '1.5 KB'
     """
+    if byte is None or byte < 0:
+        byte = 0
     units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
     for unit in units:
         if byte < 1024:
