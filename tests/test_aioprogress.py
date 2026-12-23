@@ -3,6 +3,7 @@
 Run: python -m unittest discover -s tests
 """
 import asyncio
+import hashlib
 import inspect
 import os
 import tempfile
@@ -18,6 +19,7 @@ from aioprogress import (
 from aioprogress.fetch_info import URLInfoFetcher
 
 DATA = bytes(range(256)) * 8192  # 2 MiB, non-uniform so corruption shows
+OTHER = bytes(reversed(range(256))) * 8192
 
 
 class Server:
@@ -33,31 +35,34 @@ class Server:
 
     async def handler(self, request):
         self.requests.append((request.method, request.headers.get('Range')))
+        self.last_headers = dict(request.headers)
+        data = OTHER if request.path == '/other.mp4' else DATA
         if self.status != 200:
             return web.Response(status=self.status)
-        headers = {'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes'}
+        headers = {'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes',
+                   'ETag': '"v1"'}
         if self.disposition:
             headers['Content-Disposition'] = self.disposition
         if request.method == 'HEAD':
             if self.reject_head:
                 return web.Response(status=405)
-            headers['Content-Length'] = str(len(DATA))
+            headers['Content-Length'] = str(len(data))
             return web.Response(headers=headers)
         range_header = request.headers.get('Range')
         if range_header and not self.ignore_range:
             start = int(range_header.split('=')[1].split('-')[0])
-            if start >= len(DATA):
+            if start >= len(data):
                 return web.Response(status=416, headers={
-                    'Content-Range': f'bytes */{len(DATA)}'})
-            body = DATA[start:]
-            headers['Content-Range'] = f'bytes {start}-{len(DATA) - 1}/{len(DATA)}'
+                    'Content-Range': f'bytes */{len(data)}'})
+            body = data[start:]
+            headers['Content-Range'] = f'bytes {start}-{len(data) - 1}/{len(data)}'
             headers['Content-Length'] = str(len(body))
             return web.Response(status=206, body=body, headers=headers)
-        body = DATA
+        body = data
         if self.truncate_after is not None:
             # Claim the full length but close early.
             resp = web.StreamResponse(headers={
-                **headers, 'Content-Length': str(len(DATA))})
+                **headers, 'Content-Length': str(len(data))})
             await resp.prepare(request)
             await resp.write(body[:self.truncate_after])
             request.transport.close()
@@ -71,12 +76,14 @@ class AioprogressTest(unittest.IsolatedAsyncioTestCase):
         self.server = Server()
         app = web.Application()
         app.router.add_route('*', '/file.mp4', self.server.handler)
+        app.router.add_route('*', '/other.mp4', self.server.handler)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, '127.0.0.1', 0)
         await site.start()
         port = site._server.sockets[0].getsockname()[1]
         self.url = f'http://127.0.0.1:{port}/file.mp4'
+        self.other_url = f'http://127.0.0.1:{port}/other.mp4'
         self.tmp = tempfile.mkdtemp()
 
     async def asyncTearDown(self):
@@ -89,8 +96,8 @@ class AioprogressTest(unittest.IsolatedAsyncioTestCase):
     def test_progress_speed_uses_real_interval(self):
         got = []
         p = Progress(got.append, interval=10)
-        p.start_time = time.time() - 10
-        p.last_edit = time.time() - 10
+        p.start_time = time.monotonic() - 10
+        p.last_edit = time.monotonic() - 10
         p.last_bytes = 0
         p(10_000_000, 100_000_000)
         self.assertAlmostEqual(got[-1].speed, 1_000_000, delta=50_000)
@@ -283,6 +290,84 @@ class AioprogressTest(unittest.IsolatedAsyncioTestCase):
             d.cancel()
             result = await asyncio.wait_for(task, timeout=5)
         self.assertIsNone(result)
+
+
+    # --- audit hardening ----------------------------------------------
+    async def test_same_output_path_serializes(self):
+        manager = DownloadManager(max_concurrent=2)
+        same = self.out('same.mp4')
+        await manager.add_download(
+            self.url, same, DownloadConfig(max_retries=0, overwrite_existing=True),
+            progress_callback=lambda d: None)
+        await manager.add_download(
+            self.other_url, same,
+            DownloadConfig(max_retries=0, overwrite_existing=True),
+            progress_callback=lambda d: None)
+        results = await manager.start_all()
+        self.assertTrue(all(isinstance(v, str) for v in results.values()))
+        # One complete file wins; never an interleaved mix.
+        self.assertIn(open(same, 'rb').read(), (DATA, OTHER))
+
+    def test_config_repr_redacts_secrets(self):
+        cfg = DownloadConfig(proxy_auth=('u', 'secret-pass'),
+                             headers={'Authorization': 'Bearer secret-token'})
+        self.assertNotIn('secret-pass', repr(cfg))
+        self.assertNotIn('secret-token', repr(cfg))
+
+    async def test_expected_sha256(self):
+        digest = hashlib.sha256(DATA).hexdigest()
+        async with AsyncDownloader(
+                self.url, self.out(),
+                DownloadConfig(max_retries=0, expected_sha256=digest),
+                progress_callback=lambda d: None) as d:
+            result = await d.start()
+        self.assertEqual(open(result, 'rb').read(), DATA)
+        async with AsyncDownloader(
+                self.url, self.out('bad.mp4'),
+                DownloadConfig(max_retries=3, retry_delay=0.01,
+                               expected_sha256='0' * 64),
+                progress_callback=lambda d: None) as d:
+            with self.assertRaises(ValueError):
+                await d.start()
+
+    async def test_if_range_sent_on_resume(self):
+        with open(self.out(), 'wb') as f:
+            f.write(DATA[:500_000])
+        async with AsyncDownloader(self.url, self.out(),
+                                   DownloadConfig(max_retries=0),
+                                   progress_callback=lambda d: None) as d:
+            await d.start()
+        self.assertEqual(self.server.last_headers.get('If-Range'), '"v1"')
+
+    async def test_ssrf_guard_opt_in(self):
+        with self.assertRaises(ValueError):
+            await get_url_info(self.url, __import__(
+                'aioprogress').FetchConfig(allow_private_hosts=False))
+
+    async def test_manager_max_queued_and_shared_session(self):
+        manager = DownloadManager(max_concurrent=2, max_queued=1,
+                                  shared_session=True)
+        await manager.add_download(self.url, self.out('a.mp4'),
+                                   DownloadConfig(max_retries=0),
+                                   progress_callback=lambda d: None)
+        with self.assertRaises(RuntimeError):
+            await manager.add_download(self.url, self.out('b.mp4'))
+        results = await manager.start_all()
+        self.assertTrue(all(isinstance(v, str) for v in results.values()))
+        await manager.close()
+        self.assertIsNone(manager._session)
+
+    def test_progress_speed_smoothing_opt_in(self):
+        got = []
+        p = Progress(got.append, interval=0, speed_smoothing=0.5)
+        p(0, 10**9)
+        p.last_edit -= 1
+        p(1_000_000, 10**9)   # instant 1 MB/s, smoothed starts there
+        p.last_edit -= 1
+        p(1_000_000, 10**9)   # instant 0, smoothed halves
+        self.assertAlmostEqual(got[-1].speed, 500_000, delta=50_000)
+        with self.assertRaises(ValueError):
+            Progress(got.append, speed_smoothing=1.0)
 
     # --- manager / speedtest / compat ---------------------------------
     async def test_manager_ids_do_not_collide_after_removal(self):
