@@ -4,7 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from inspect import iscoroutinefunction
-from time import time
+from time import monotonic
 from typing import Optional
 
 from aioprogress.utils import format_bytes, format_time
@@ -91,6 +91,7 @@ class _ProgressBase:
             callback: Optional[callable] = None,
             interval: float = 1.0,
             loop: asyncio.AbstractEventLoop = None,
+            speed_smoothing: float = 0.0,
             **kwargs,
     ) -> None:
         """
@@ -100,7 +101,13 @@ class _ProgressBase:
             callback: Function to call with progress updates. If None, uses default printer
             interval: Minimum time between updates in seconds
             loop: Event loop for async callbacks. Uses the running loop if None
+            speed_smoothing: EMA factor in [0, 1) for reported speed/ETA;
+                0 (default) keeps the historical instantaneous speed.
         """
+        if not 0.0 <= speed_smoothing < 1.0:
+            raise ValueError("speed_smoothing must be in [0, 1)")
+        self.speed_smoothing = speed_smoothing
+        self._smoothed_speed: float | None = None
         self.callback = callback or self.default
         self.interval = interval
         self.start_time: float | None = None
@@ -120,9 +127,10 @@ class _ProgressBase:
         self.last_edit = 0
         self.last_bytes = 0
         self._pending_data = None
+        self._smoothed_speed = None
 
     def _get_progress(self, current: float, total: float) -> Optional[ProgressData]:
-        now = time()
+        now = monotonic()
 
         if self.start_time is None:
             self.start_time = now
@@ -149,6 +157,14 @@ class _ProgressBase:
         else:
             dt = now - self.last_edit
             speed = (current - self.last_bytes) / dt if dt > 0 else 0.0
+            if self.speed_smoothing:
+                if self._smoothed_speed is None:
+                    self._smoothed_speed = speed
+                else:
+                    self._smoothed_speed = (
+                        self.speed_smoothing * self._smoothed_speed
+                        + (1 - self.speed_smoothing) * speed)
+                speed = self._smoothed_speed
         self.last_edit = now
         self.last_bytes = current
 
@@ -273,12 +289,14 @@ class SyncProgress(_ProgressBase):
 
     def __init__(self, callback: Optional[callable] = None,
                  interval: float = 1.0,
-                 loop: asyncio.AbstractEventLoop = None, **kwargs) -> None:
+                 loop: asyncio.AbstractEventLoop = None,
+                 speed_smoothing: float = 0.0, **kwargs) -> None:
         if callback is not None and iscoroutinefunction(callback):
             raise TypeError(
                 "SyncProgress requires a synchronous callback; "
                 "use AsyncProgress or Progress for async callbacks")
-        super().__init__(callback, interval, loop, **kwargs)
+        super().__init__(callback, interval, loop,
+                         speed_smoothing=speed_smoothing, **kwargs)
 
     def __call__(self, current: float, total: float) -> None:
         datas = self._get_progress(current, total)

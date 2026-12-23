@@ -49,6 +49,19 @@ additive and opt-in.
   the `aioprogress[socks]` extra.
 
 ### Added
+- Audit hardening (2026-12-23, still 0.2.3, API/defaults unchanged):
+  same-output-path downloads serialize process-wide instead of
+  interleaving writes; config reprs redact proxy auth/headers;
+  resume sends If-Range (ETag/Last-Modified) so a changed resource
+  restarts instead of splicing versions; disk-space precheck with
+  terminal ENOSPC/permission errors; retry backoff jitter + cap;
+  DownloadManager uses a bounded worker pool, with opt-in
+  `max_queued` and `shared_session` (+ `close()`); AsyncDownloader
+  accepts an injected `session=`; opt-in `expected_sha256`
+  verification; opt-in SSRF guard `allow_private_hosts=False` on
+  DownloadConfig/FetchConfig; Progress uses a monotonic clock with
+  opt-in `speed_smoothing` EMA; `py.typed` and `aioprogress[magic]`
+  extra.
 - `DownloadConfig(atomic_output=True)` (opt-in): download into
   `<output>.part` and rename into place on completion.
 - `SyncProgress` (sync `__call__`, sync callbacks only) and

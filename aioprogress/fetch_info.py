@@ -11,6 +11,7 @@ from enum import Enum
 import aiohttp
 
 from ._proxy import build_connector, proxy_request_kwargs
+from ._security import ensure_url_allowed
 
 
 class FetchMethod(Enum):
@@ -113,7 +114,7 @@ class FetchConfig:
     timeout: aiohttp.ClientTimeout = field(default_factory=lambda: aiohttp.ClientTimeout(total=30))
     max_redirects: int = 10
     user_agent: str = "URLInfoFetcher/2.0"
-    headers: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict, repr=False)
     use_head_request: bool = True
     use_partial_get: bool = True
     partial_size: int = 16384
@@ -121,9 +122,10 @@ class FetchConfig:
     enable_magic_bytes: bool = True
     validate_ssl: bool = True
     proxy_url: typing.Optional[str] = None
-    proxy_auth: typing.Optional[typing.Tuple[str, str]] = None
-    proxy_headers: dict = field(default_factory=dict)
+    proxy_auth: typing.Optional[typing.Tuple[str, str]] = field(default=None, repr=False)
+    proxy_headers: dict = field(default_factory=dict, repr=False)
     trust_env: bool = True
+    allow_private_hosts: bool = True
     libmagic_available: bool = field(init=False)
     force_extension_detection: bool = True
 
@@ -749,6 +751,7 @@ class URLInfoFetcher:
         """
         if not self.session:
             raise RuntimeError("Use async context manager or call __aenter__ first")
+        await ensure_url_allowed(url, self.config.allow_private_hosts)
 
         info = URLInfo(url=url)
         head_ok = False

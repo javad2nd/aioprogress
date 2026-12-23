@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import hashlib
 import logging
 import os
+import random
+import shutil
 import typing
 from dataclasses import dataclass, field
 from os.path import basename, dirname, join
@@ -15,6 +19,7 @@ import aiofiles.os
 import aiohttp
 
 from ._proxy import build_connector, proxy_request_kwargs
+from ._security import ensure_url_allowed
 from .events import (
     DownloadCancelledEvent, DownloadCompleteEvent, DownloadEvent,
     DownloadFailureEvent, DownloadPausedEvent, DownloadResumedEvent,
@@ -29,6 +34,36 @@ logger = logging.getLogger(__name__)
 # Chunk size used when chunk_size <= 0 ("as fast as possible"): bounded so
 # a fast connection cannot hand us an arbitrarily large in-memory chunk.
 _DEFAULT_CHUNK_SIZE = 256 * 1024
+
+# One lock per output path (process-wide): two downloads writing the
+# same file concurrently would interleave/corrupt each other, so they
+# serialize instead. Refcounted so the registry does not grow forever.
+_path_locks: dict[str, asyncio.Lock] = {}
+_path_lock_refs: dict[str, int] = {}
+
+
+class _PathLock:
+    def __init__(self, path: str):
+        self.key = os.path.abspath(path)
+
+    async def __aenter__(self):
+        lock = _path_locks.get(self.key)
+        if lock is None:
+            lock = _path_locks[self.key] = asyncio.Lock()
+        _path_lock_refs[self.key] = _path_lock_refs.get(self.key, 0) + 1
+        self._lock = lock
+        await lock.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        self._lock.release()
+        refs = _path_lock_refs.get(self.key, 1) - 1
+        if refs <= 0:
+            _path_lock_refs.pop(self.key, None)
+            _path_locks.pop(self.key, None)
+        else:
+            _path_lock_refs[self.key] = refs
+
 
 # HTTP statuses worth retrying; other 4xx are terminal.
 _RETRYABLE_STATUSES = {408, 425, 429, 500, 502, 503, 504}
@@ -63,6 +98,11 @@ class DownloadConfig:
             place on completion, so a partial file is never mistaken for
             a finished one. Resume then continues from the .part file.
             Default False keeps the historical direct-write behavior.
+        expected_sha256: Optional hex digest; when set, the finished
+            file is hashed and a mismatch raises instead of completing.
+        allow_private_hosts: Set False to refuse URLs resolving to
+            private/loopback/link-local addresses (SSRF guard for
+            user-supplied URLs). Default True keeps historical behavior.
 
     Example:
         >>> config = DownloadConfig(
@@ -81,7 +121,7 @@ class DownloadConfig:
     resume_downloads: bool = True
     overwrite_existing: bool = False
     validate_ssl: bool = True
-    headers: dict = field(default_factory=dict)
+    headers: dict = field(default_factory=dict, repr=False)
     allowed_extensions: set = field(default_factory=set)
     validate_content_type: bool = False
     expected_content_types: set = field(default_factory=set)
@@ -89,10 +129,13 @@ class DownloadConfig:
     progress_kwargs: dict = field(default_factory=dict)
     auto_create_dirs: bool = True
     proxy_url: typing.Optional[str] = None
-    proxy_auth: typing.Optional[typing.Tuple[str, str]] = None
-    proxy_headers: dict = field(default_factory=dict)
+    proxy_auth: typing.Optional[typing.Tuple[str, str]] = field(
+        default=None, repr=False)
+    proxy_headers: dict = field(default_factory=dict, repr=False)
     trust_env: bool = True
     atomic_output: bool = False
+    expected_sha256: typing.Optional[str] = None
+    allow_private_hosts: bool = True
 
     def __post_init__(self):
         # Copy mutable inputs so later caller-side mutation (or sharing
@@ -104,6 +147,12 @@ class DownloadConfig:
             str(ext).lower().lstrip('.') for ext in self.allowed_extensions}
         self.expected_content_types = {
             str(ct).lower() for ct in self.expected_content_types}
+        if self.expected_sha256 is not None:
+            digest = str(self.expected_sha256).strip().lower()
+            if len(digest) != 64 or any(c not in '0123456789abcdef'
+                                         for c in digest):
+                raise ValueError("expected_sha256 must be a 64-char hex digest")
+            self.expected_sha256 = digest
 
 
 class AsyncDownloader:
@@ -154,7 +203,8 @@ class AsyncDownloader:
             on_cancel: typing.Optional[typing.Callable] = None,
             on_pause: typing.Optional[typing.Callable] = None,
             on_resume: typing.Optional[typing.Callable] = None,
-            on_validation: typing.Optional[typing.Callable] = None
+            on_validation: typing.Optional[typing.Callable] = None,
+            session: typing.Optional[aiohttp.ClientSession] = None
     ):
         self.url = url
         self.output_path = output_path
@@ -165,6 +215,8 @@ class AsyncDownloader:
         self.downloaded_bytes = 0
         self.total_bytes = 0
         self.session: aiohttp.ClientSession = None
+        self._external_session = session
+        self._owns_session = session is None
         self.fetcher: typing.Optional[URLInfoFetcher] = None
         self.cancel_event = asyncio.Event()
         self.pause_event = asyncio.Event()
@@ -216,16 +268,28 @@ class AsyncDownloader:
                                  type(event).__name__)
 
     async def __aenter__(self):
-        """Set up one shared HTTP session and fetch URL metadata."""
-        connector = build_connector(self.config.validate_ssl,
-                                    self.config.proxy_url,
-                                    self.config.proxy_auth)
-        self.session = aiohttp.ClientSession(
-            connector=connector,
-            timeout=self.config.timeout,
-            headers=self.config.headers,
-            trust_env=self.config.trust_env,
-        )
+        """Set up one shared HTTP session and fetch URL metadata.
+
+        With an injected ``session=`` the caller's session/pool is
+        reused (and not closed here); connector-level config such as
+        proxy_url/validate_ssl then belongs to that session, while
+        per-request proxy settings still apply.
+        """
+        await ensure_url_allowed(self.url, self.config.allow_private_hosts)
+        if self._external_session is not None:
+            self.session = self._external_session
+            self._owns_session = False
+        else:
+            connector = build_connector(self.config.validate_ssl,
+                                        self.config.proxy_url,
+                                        self.config.proxy_auth)
+            self.session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=self.config.timeout,
+                headers=self.config.headers,
+                trust_env=self.config.trust_env,
+            )
+            self._owns_session = True
         try:
             fetch_config = FetchConfig(
                 timeout=self.config.timeout,
@@ -235,22 +299,24 @@ class AsyncDownloader:
                 proxy_auth=self.config.proxy_auth,
                 proxy_headers=self.config.proxy_headers,
                 trust_env=self.config.trust_env,
+                allow_private_hosts=self.config.allow_private_hosts,
             )
             # Share the download session/pool with the metadata fetcher
             # instead of opening a second session per download.
             self.fetcher = URLInfoFetcher(fetch_config, session=self.session)
             self.url_info = await self.fetcher.fetch_info(self.url)
         except BaseException:
-            await self.session.close()
+            if self._owns_session:
+                await self.session.close()
             self.session = None
             raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Clean up the HTTP session."""
-        if self.session:
+        """Clean up the HTTP session (unless caller-owned)."""
+        if self.session and self._owns_session:
             await self.session.close()
-            self.session = None
+        self.session = None
 
     def _get_filename_from_response(self, response: aiohttp.ClientResponse) -> str:
         """Extract a sanitized filename from response headers or the URL."""
@@ -376,6 +442,9 @@ class AsyncDownloader:
     def _is_retryable(error: BaseException) -> bool:
         if isinstance(error, (ValueError, FileExistsError)):
             return False
+        if isinstance(error, OSError) and error.errno in (
+                errno.ENOSPC, errno.EACCES, errno.EPERM, errno.EROFS):
+            return False
         if isinstance(error, aiohttp.ClientResponseError):
             return error.status in _RETRYABLE_STATUSES or error.status >= 500
         return True
@@ -404,8 +473,13 @@ class AsyncDownloader:
             try:
                 if attempt > 0:
                     self.state = DownloadState.RETRYING
-                    delay = self._retry_after(self._last_error) or \
-                        self.config.retry_delay * (2 ** (attempt - 1))
+                    delay = self._retry_after(self._last_error)
+                    if delay is None:
+                        # Exponential backoff with jitter so concurrent
+                        # downloads do not retry in lockstep; capped.
+                        delay = min(
+                            self.config.retry_delay * (2 ** (attempt - 1)),
+                            300.0) * random.uniform(0.5, 1.5)
                     await self._emit_event(DownloadRetryEvent(
                         url=self.url, output_path=self.output_path,
                         timestamp=time(), state=self.state, attempt=attempt,
@@ -453,14 +527,32 @@ class AsyncDownloader:
 
         output_path = await self._resolve_output_path(filename)
         work_path = self._work_path(output_path)
+        # Serialize downloads targeting the same output path (also
+        # across separate AsyncDownloader/DownloadManager instances).
+        async with _PathLock(output_path):
+            return await self._download_locked(output_path, work_path)
+
+    async def _download_locked(self, output_path: str,
+                               work_path: str) -> typing.Optional[str]:
         self.resume_position = await self._plan_resume(output_path)
+        self._check_disk_space(output_path)
 
         # At most one internal restart: when the server answers a Range
         # request with a full 200 body or a mismatched Content-Range, we
         # truncate and start over instead of appending corrupt data.
         for restart in range(2):
-            headers = {"Range": f"bytes={self.resume_position}-"} \
-                if self.resume_position > 0 else {}
+            headers = {}
+            if self.resume_position > 0:
+                headers["Range"] = f"bytes={self.resume_position}-"
+                # If the resource changed since the partial download,
+                # If-Range makes the server send the full body (200),
+                # which the restart logic below handles, instead of
+                # splicing two different versions together.
+                validator = None
+                if self.url_info:
+                    validator = self.url_info.etag or self.url_info.last_modified
+                if validator:
+                    headers["If-Range"] = validator
             async with (await self._make_request(headers) as response):
                 if response.status == 416 and self.resume_position > 0:
                     total = self.url_info.size if self.url_info else None
@@ -531,6 +623,23 @@ class AsyncDownloader:
 
         raise IOError("Download failed after range restart")
 
+    def _check_disk_space(self, output_path: str) -> None:
+        """Fail fast when the known remaining size cannot fit on disk."""
+        total = self.url_info.size if self.url_info else None
+        if not total:
+            return
+        remaining = max(total - self.resume_position, 0)
+        parent = dirname(os.path.abspath(output_path))
+        try:
+            free = shutil.disk_usage(parent).free
+        except OSError:
+            return
+        if free < remaining:
+            raise OSError(
+                errno.ENOSPC,
+                f"Not enough disk space: need {remaining} bytes, "
+                f"have {free} free")
+
     @staticmethod
     def _parse_range_start(content_range: str) -> typing.Optional[int]:
         # "bytes 500-999/1000"
@@ -562,6 +671,18 @@ class AsyncDownloader:
 
     async def _finish(self, output_path: str, work_path: str,
                       emit_progress: bool = False) -> str:
+        if self.config.expected_sha256:
+            digest = hashlib.sha256()
+            async with aiofiles.open(work_path, 'rb') as f:
+                while True:
+                    chunk = await f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            if digest.hexdigest() != self.config.expected_sha256:
+                raise ValueError(
+                    "SHA-256 mismatch: downloaded file does not match "
+                    "expected_sha256")
         if work_path != output_path:
             await aiofiles.os.replace(work_path, output_path)
         self.state = DownloadState.COMPLETED
@@ -638,6 +759,13 @@ class DownloadManager:
 
     Args:
         max_concurrent: Maximum number of simultaneous downloads
+        max_queued: Optional cap on pending (not yet finished) downloads;
+            add_download raises RuntimeError beyond it. Default None
+            keeps the historical unbounded queue.
+        shared_session: Reuse one HTTP session/connection pool for all
+            downloads instead of one session per download. Call
+            ``await manager.close()`` when done. Default False keeps
+            the historical per-download sessions.
 
     Example:
         >>> manager = DownloadManager(max_concurrent=3)
@@ -645,12 +773,36 @@ class DownloadManager:
         >>> results = await manager.start_all()
     """
 
-    def __init__(self, max_concurrent: int = 5):
+    def __init__(self, max_concurrent: int = 5,
+                 max_queued: typing.Optional[int] = None,
+                 shared_session: bool = False):
         self.max_concurrent = max_concurrent
+        self.max_queued = max_queued
+        self.shared_session = shared_session
         self.downloads: dict[str, AsyncDownloader] = {}
         self.semaphore = asyncio.Semaphore(max_concurrent)
         self._counter = 0
         self._results: dict[str, typing.Any] = {}
+        self._session: typing.Optional[aiohttp.ClientSession] = None
+
+    async def _get_shared_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(
+                    limit=max(self.max_concurrent * 2, 10)))
+        return self._session
+
+    async def close(self):
+        """Close the shared session, if one was created."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close()
 
     async def add_download(
             self,
@@ -662,6 +814,11 @@ class DownloadManager:
             **event_handlers
     ) -> str:
         """Add a download to the manager; returns its download ID."""
+        if self.max_queued is not None:
+            pending = sum(1 for i in self.downloads if i not in self._results)
+            if pending >= self.max_queued:
+                raise RuntimeError(
+                    f"Download queue is full ({self.max_queued} pending)")
         if download_id is None:
             # Monotonic counter: len(downloads) collides after removals.
             while True:
@@ -687,6 +844,8 @@ class DownloadManager:
             return result
 
         downloader = self.downloads[download_id]
+        if self.shared_session and downloader._external_session is None:
+            downloader._external_session = await self._get_shared_session()
         async with self.semaphore:
             async with downloader:
                 try:
@@ -704,16 +863,36 @@ class DownloadManager:
         result instead of downloading again. Failed downloads have their
         exception as the value.
         """
-        tasks = {
-            download_id: asyncio.create_task(self.start_download(download_id))
-            for download_id in list(self.downloads)
-        }
-        results = {}
-        for download_id, task in tasks.items():
-            try:
-                results[download_id] = await task
-            except Exception as e:
-                results[download_id] = e
+        pending = [i for i in list(self.downloads) if i not in self._results]
+        results = {i: self._results[i] for i in self.downloads
+                   if i in self._results}
+        queue: asyncio.Queue = asyncio.Queue()
+        for download_id in pending:
+            queue.put_nowait(download_id)
+
+        async def worker():
+            while True:
+                try:
+                    download_id = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    results[download_id] = await self.start_download(download_id)
+                except Exception as e:
+                    results[download_id] = e
+                finally:
+                    queue.task_done()
+
+        # Bounded worker pool: a huge queue no longer means a huge
+        # number of live tasks waiting on the semaphore.
+        workers = [asyncio.create_task(worker())
+                   for _ in range(min(self.max_concurrent, len(pending)))]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for w in workers:
+                w.cancel()
+            raise
         return results
 
     def cancel_download(self, download_id: str):
